@@ -236,9 +236,14 @@ button,input,textarea,select{font:inherit}button{cursor:pointer}
     <div class="modal-head"><div class="modal-title">AI 자동 분류</div><button class="close" onclick="closeModal('aiOverlay')">×</button></div>
     <div class="modal-body">
       <div class="field">
-        <label class="label">Gemini API Key</label>
-        <input id="apiKey" type="password" placeholder="AIza...">
-        <div class="help">이 브라우저의 localStorage에 저장됨.</div>
+        <label class="label">AI 선택</label>
+        <select id="aiProvider" onchange="onProviderChange()" style="width:100%;margin-bottom:12px;padding:10px;border:1px solid #ddd;border-radius:8px;font:inherit;background:#fff">
+          <option value="groq">Groq (무료 · llama-3.3-70b)</option>
+          <option value="gemini">Gemini</option>
+        </select>
+        <label id="apiKeyLabel" class="label">Groq API Key</label>
+        <input id="apiKey" type="password" placeholder="gsk_...">
+        <div class="help">이 브라우저의 localStorage에 저장됨. (AI마다 키 따로 저장)</div>
       </div>
       <div class="ai-note">현재 북마크를 AI가 보고 <strong>대분류 + 소분류</strong>를 자동 지정함. 제목과 URL은 그대로 유지함.</div>
       <div class="manual-note">대분류는 <strong>현재 카테고리 목록 안에서만</strong> 선택함. 네가 카테고리를 추가/수정하면 AI 기준도 같이 바뀜. 성인물은 AI에 보내지 않고 NONE 처리함.</div>
@@ -252,6 +257,10 @@ button,input,textarea,select{font:inherit}button{cursor:pointer}
 <script>
 const DATA_KEY = "digitalArchiveData";
 const API_KEY = "digitalArchiveGeminiKey";
+const GROQ_KEY = "digitalArchiveGroqKey";
+const PROVIDER_KEY = "digitalArchiveAIProvider";
+const GROQ_MODEL = "llama-3.3-70b-versatile";
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
 const CATEGORY_KEY = "digitalArchiveCategories";
 const CATEGORY_TREE_KEY = "digitalArchiveCategoryTree";
 
@@ -1144,10 +1153,12 @@ async function runAI(){
   clearError();
   if(!archive.length){showError("먼저 북마크를 가져와줘.");return}
 
+  const provider = document.getElementById("aiProvider").value;
   const key = document.getElementById("apiKey").value.trim();
-  if(!key){showError("Gemini API Key를 입력해줘.");return}
+  if(!key){showError(`${provider==="groq"?"Groq":"Gemini"} API Key를 입력해줘.`);return}
 
-  localStorage.setItem(API_KEY,key);
+  localStorage.setItem(storageKeyFor(provider),key);
+  localStorage.setItem(PROVIDER_KEY,provider);
   const button = document.getElementById("aiButton");
   button.disabled = true;
   button.textContent = "분류 중...";
@@ -1157,7 +1168,7 @@ async function runAI(){
   const pendingIndexes = [];
   let adultSkipped = 0;
 
-  // 성인물은 Gemini에 아예 보내지 않음.
+  // 성인물은 AI에 아예 보내지 않음.
   for(let i=0;i<classified.length;i++){
     if(isAdultBookmark(classified[i])){
       classified[i].mainCategory = "NONE";
@@ -1182,7 +1193,7 @@ async function runAI(){
   const errors = [];
 
   try{
-    const chunkSize = 20;
+    const chunkSize = provider === "groq" ? 15 : 20;
 
     for(let start=0; start<pendingIndexes.length; start+=chunkSize){
       const indexChunk = pendingIndexes.slice(start,start+chunkSize);
@@ -1222,36 +1233,7 @@ ${categoryRules}
 ${JSON.stringify(chunk,null,2)}`;
 
       try{
-        const response = await fetch(
-          "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
-          {
-            method:"POST",
-            headers:{
-              "Content-Type":"application/json",
-              "x-goog-api-key":key
-            },
-            body:JSON.stringify({
-              contents:[{parts:[{text:prompt}]}],
-              generationConfig:{responseMimeType:"application/json"}
-            })
-          }
-        );
-
-        if(!response.ok){
-          let msg = `API 오류 (${response.status})`;
-          try{
-            const data = await response.json();
-            if(data?.error?.message) msg += `\n${data.error.message}`;
-          }catch{}
-          throw new Error(msg);
-        }
-
-        const data = await response.json();
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if(!text) throw new Error("Gemini가 결과를 반환하지 않았습니다.");
-
-        const parsed = JSON.parse(text);
-        if(!Array.isArray(parsed)) throw new Error("Gemini 결과가 배열이 아닙니다.");
+        const parsed = await callAI(provider,key,prompt);
 
         let applied = 0;
         parsed.forEach((result,indexInChunk) => {
@@ -1290,6 +1272,89 @@ ${JSON.stringify(chunk,null,2)}`;
     button.disabled = false;
     button.textContent = "자동 분류 시작";
   }
+}
+
+function storageKeyFor(provider){ return provider === "groq" ? GROQ_KEY : API_KEY; }
+
+function onProviderChange(){
+  const provider = document.getElementById("aiProvider").value;
+  document.getElementById("apiKeyLabel").textContent = provider === "groq" ? "Groq API Key" : "Gemini API Key";
+  const input = document.getElementById("apiKey");
+  input.placeholder = provider === "groq" ? "gsk_..." : "AIza...";
+  input.value = localStorage.getItem(storageKeyFor(provider)) || "";
+}
+
+async function fetchWithRetry(url, options, maxRetry = 4){
+  for(let attempt = 0; ; attempt++){
+    const response = await fetch(url, options);
+    if(response.status !== 429 || attempt >= maxRetry) return response;
+    const ra = parseFloat(response.headers.get("retry-after"));
+    const wait = (isFinite(ra) ? ra : 8 * (attempt + 1)) * 1000 + 500;
+    document.getElementById("progressText").textContent = `요청 한도 도달 · ${Math.ceil(wait/1000)}초 기다리는 중...`;
+    await new Promise(r => setTimeout(r, wait));
+  }
+}
+
+async function readApiError(response){
+  let msg = `API 오류 (${response.status})`;
+  try{
+    const data = await response.json();
+    if(data?.error?.message) msg += `\n${data.error.message}`;
+  }catch{}
+  return new Error(msg);
+}
+
+async function callAI(provider, key, prompt){
+  return provider === "groq" ? callGroq(key, prompt) : callGemini(key, prompt);
+}
+
+async function callGroq(key, prompt){
+  const response = await fetchWithRetry("https://api.groq.com/openai/v1/chat/completions", {
+    method:"POST",
+    headers:{ "Content-Type":"application/json", "Authorization":`Bearer ${key}` },
+    body:JSON.stringify({
+      model:GROQ_MODEL,
+      temperature:0,
+      response_format:{ type:"json_object" },
+      messages:[
+        { role:"system", content:"너는 JSON만 출력한다. 반드시 {\"results\":[...]} 형태의 JSON 객체 하나만 반환한다. 배열 원소 형식은 사용자 요청의 형식을 따른다." },
+        { role:"user", content:prompt }
+      ]
+    })
+  });
+  if(!response.ok) throw await readApiError(response);
+
+  const data = await response.json();
+  const text = data?.choices?.[0]?.message?.content;
+  if(!text) throw new Error("Groq가 결과를 반환하지 않았습니다.");
+
+  const obj = JSON.parse(text);
+  const parsed = Array.isArray(obj) ? obj : (Array.isArray(obj?.results) ? obj.results : Object.values(obj || {}).find(Array.isArray));
+  if(!Array.isArray(parsed)) throw new Error("Groq 결과가 배열이 아닙니다.");
+  return parsed;
+}
+
+async function callGemini(key, prompt){
+  const response = await fetchWithRetry(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+    {
+      method:"POST",
+      headers:{ "Content-Type":"application/json", "x-goog-api-key":key },
+      body:JSON.stringify({
+        contents:[{parts:[{text:prompt}]}],
+        generationConfig:{responseMimeType:"application/json"}
+      })
+    }
+  );
+  if(!response.ok) throw await readApiError(response);
+
+  const data = await response.json();
+  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if(!text) throw new Error("Gemini가 결과를 반환하지 않았습니다.");
+
+  const parsed = JSON.parse(text);
+  if(!Array.isArray(parsed)) throw new Error("Gemini 결과가 배열이 아닙니다.");
+  return parsed;
 }
 
 function isAdultBookmark(item){
@@ -1352,10 +1417,9 @@ document.addEventListener("DOMContentLoaded", () => {
   loadCategories();
   loadArchive();
 
-  const savedKey = localStorage.getItem(API_KEY);
-  if(savedKey){
-    document.getElementById("apiKey").value = savedKey;
-  }
+  const savedProvider = localStorage.getItem(PROVIDER_KEY) || "groq";
+  document.getElementById("aiProvider").value = savedProvider;
+  onProviderChange();
 
   render();
 });
