@@ -143,6 +143,7 @@ button,input,textarea,select{font:inherit}button{cursor:pointer}
       <div class="actions">
         <button class="action" onclick="openHTMLImport()">북마크 HTML</button>
         <button class="action" onclick="document.getElementById('orgFile').click()">정리 파일</button>
+        <button id="cloudBtn" class="action" onclick="window.cloudToggle&&window.cloudToggle()">☁ 로그인</button>
         <button class="action" onclick="exportBackup()">백업 저장</button>
         <button class="action danger" onclick="clearAllBookmarks()">전체 삭제</button>
         <button class="action" onclick="openCategoryManager()">카테고리</button>
@@ -358,10 +359,11 @@ let randomHistory = [];
 let randomHistoryPos = -1;
 let quick = false;
 let qi = 0;
+let cloudSuppress = false;
 
 function categoryNames(){ return categoryTree.map(x => x.name); }
 function findCategory(name){ return categoryTree.find(x => x.name === name); }
-function saveCategories(){ localStorage.setItem(CATEGORY_KEY, JSON.stringify(categoryNames())); localStorage.setItem(CATEGORY_TREE_KEY, JSON.stringify(categoryTree)); }
+function saveCategories(){ localStorage.setItem(CATEGORY_KEY, JSON.stringify(categoryNames())); localStorage.setItem(CATEGORY_TREE_KEY, JSON.stringify(categoryTree)); if(!cloudSuppress && window.cloudSchedule) window.cloudSchedule(); }
 function uniqueClean(list){ return [...new Set(list.map(x => String(x || "").trim()).filter(Boolean))]; }
 function uniqueTree(tree){
   const out=[];
@@ -474,7 +476,7 @@ function loadArchive(){
   }
 }
 
-function saveData(){ localStorage.setItem(DATA_KEY, JSON.stringify(archive)); }
+function saveData(){ localStorage.setItem(DATA_KEY, JSON.stringify(archive)); if(!cloudSuppress && window.cloudSchedule) window.cloudSchedule(); }
 
 function normalizeCategory(value){
   const main=String(value || "").trim();
@@ -765,6 +767,7 @@ function clearAllBookmarks(){
   randomHistoryPos = -1;
   selectedSubCategory = "";
   mode = "all";
+  window.cloudAllowEmpty = true;
   saveData();
   closeModal("editOverlay");
   document.getElementById("normalView").style.display = "block";
@@ -1072,6 +1075,27 @@ function backupReminder(){
     if(btn){ btn.classList.add("dark"); btn.textContent="백업 저장 ●"; }
   }
 }
+
+// ===== 서버(Firebase) 연동용 =====
+function getAppState(){ return {categories:categoryTree,bookmarks:archive}; }
+function applyCloudState(data){
+  cloudSuppress=true;
+  try{
+    categoryTree=uniqueTree(data.categories);
+    if(!categoryTree.length) categoryTree=DEFAULT_TREE.map(x=>({name:x.name,subs:[...x.subs]}));
+    archive=(data.bookmarks||[]).map(normalizeItem).filter(x=>!isBlockedBookmark(x));
+    saveCategories(); saveData();
+  }finally{ cloudSuppress=false; }
+  mode="all"; selectedSubCategory=""; qi=0;
+  document.getElementById("normalView").style.display="block";
+  document.getElementById("randomView").classList.remove("show");
+  document.querySelectorAll(".nav button").forEach(btn=>btn.classList.remove("active"));
+  const allBtn=document.querySelector('.nav button[data-mode="all"]');
+  if(allBtn) allBtn.classList.add("active");
+  render();
+}
+window.getAppState=getAppState;
+window.applyCloudState=applyCloudState;
 
 function allowMainBookmarkDrop(event){
   event.preventDefault();
@@ -1618,6 +1642,105 @@ document.addEventListener("keydown", e => {
     document.querySelectorAll(".overlay.show").forEach(x => x.classList.remove("show"));
   }
 });
+</script>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getFirestore, doc, getDoc, setDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyB3Q6m-FvP_0AH2h-whLc6ckp7H-3kNMyg",
+  authDomain: "ai-bookmark-b711f.firebaseapp.com",
+  projectId: "ai-bookmark-b711f",
+  storageBucket: "ai-bookmark-b711f.firebasestorage.app",
+  messagingSenderId: "199023789794",
+  appId: "1:199023789794:web:a2d4fa5fdde798e8e380bb"
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+let ready = false;
+let timer = null;
+
+function setStatus(text, title){
+  const b = document.getElementById("cloudBtn");
+  if(b){ b.textContent = text; b.title = title || ""; }
+}
+
+async function upload(){
+  const u = auth.currentUser;
+  if(!u || !ready) return;
+  const st = window.getAppState();
+  // 비어 있는 상태로 서버 데이터를 덮어쓰는 사고 방지 (전체 삭제를 눌렀을 때만 허용)
+  if(!st.bookmarks.length && !window.cloudAllowEmpty) return;
+  window.cloudAllowEmpty = false;
+  const json = JSON.stringify(st);
+  if(json.length > 900000){ setStatus("☁ 용량 초과", "북마크가 너무 많아서 서버에 다 못 올려요"); return; }
+  try{
+    setStatus("☁ 저장 중…");
+    await setDoc(doc(db, "users", u.uid), { data: json, count: st.bookmarks.length, updatedAt: serverTimestamp() });
+    setStatus("☁ 동기화됨 ✓", u.email || "");
+  }catch(e){
+    console.error(e);
+    setStatus("☁ 저장 실패", String(e.code || e.message));
+  }
+}
+
+window.cloudSchedule = function(){
+  if(!auth.currentUser || !ready) return;
+  clearTimeout(timer);
+  timer = setTimeout(upload, 1500);
+};
+
+async function pull(u){
+  ready = false;
+  setStatus("☁ 불러오는 중…");
+  try{
+    const snap = await getDoc(doc(db, "users", u.uid));
+    const local = window.getAppState();
+    if(snap.exists()){
+      const cloud = JSON.parse(snap.data().data);
+      const cb = cloud.bookmarks || [];
+      const lb = local.bookmarks || [];
+      if(JSON.stringify(cb) !== JSON.stringify(lb)){
+        const useCloud = lb.length === 0 || confirm(`서버에 북마크 ${cb.length}개, 이 기기에는 ${lb.length}개가 있어.\n\n[확인] 서버 것으로 바꾸기\n[취소] 이 기기 것을 서버에 올리기`);
+        if(useCloud){ window.applyCloudState(cloud); }
+        else { ready = true; await upload(); }
+      }
+    }else if(local.bookmarks.length){
+      ready = true;
+      await upload();
+    }
+    ready = true;
+    setStatus("☁ 동기화됨 ✓", u.email || "");
+  }catch(e){
+    console.error(e);
+    ready = false;
+    setStatus("☁ 오류", String(e.code || e.message));
+    alert("서버 연결 오류: " + (e.code || e.message) + "\n\nFirebase에서 Firestore 데이터베이스와 규칙 설정이 되어 있는지 확인해줘.");
+  }
+}
+
+onAuthStateChanged(auth, u => {
+  if(u) pull(u);
+  else { ready = false; setStatus("☁ 로그인"); }
+});
+
+window.cloudToggle = async function(){
+  if(auth.currentUser){
+    if(confirm("로그아웃할까?\n(이 기기의 북마크는 그대로 남아 있어)")) await signOut(auth);
+    return;
+  }
+  try{
+    await signInWithPopup(auth, new GoogleAuthProvider());
+  }catch(e){
+    console.error(e);
+    alert("로그인 실패: " + (e.code || e.message));
+  }
+};
 </script>
 </body>
 </html>
