@@ -143,6 +143,7 @@ button,input,textarea,select{font:inherit}button{cursor:pointer}
       <div class="actions">
         <button class="action" onclick="openHTMLImport()">북마크 HTML</button>
         <button class="action" onclick="document.getElementById('orgFile').click()">정리 파일</button>
+        <button class="action" onclick="exportBackup()">백업 저장</button>
         <button class="action danger" onclick="clearAllBookmarks()">전체 삭제</button>
         <button class="action" onclick="openCategoryManager()">카테고리</button>
         <button class="action" onclick="openAddBookmark()">북마크 추가</button>
@@ -284,6 +285,7 @@ const CATEGORY_TREE_KEY = "digitalArchiveCategoryTree";
 
 // 기본 카테고리 (처음 쓰는 브라우저용). 이미 저장된 카테고리가 있으면 그게 우선.
 const DEFAULT_TREE = [
+  {name:"내 채널",subs:[]},
   {name:"내 계정",subs:[]},
   {name:"블로그",subs:["분석", "이미지"]},
   {name:"앱테크",subs:["설문조사", "출석체크", "추천인"]},
@@ -315,7 +317,8 @@ const DEFAULT_TREE = [
 ];
 
 const CATEGORY_GUIDE = {
-  "내 계정":"내가 운영하는 계정·대시보드·관리자 페이지 (블로그 관리, 파트너스, 스튜디오, 로그인)",
+  "내 채널":"내가 직접 운영하고 콘텐츠를 올리는 채널 (내 유튜브·블로그·틱톡·클립·포스타입 등과 그 스튜디오/관리자)",
+  "내 계정":"내 계정·로그인·대시보드·개발 콘솔·파트너스 (쿠팡, 클라우드, API 키 등)",
   "블로그":"블로그 운영, 글쓰기, 키워드 분석, 블로그용 도구",
   "앱테크":"설문, 리워드, 포인트, 출석체크, 이벤트, 추천인, 수익형 앱",
   "부업":"부업, 수익화 아이디어, 창업, 정부지원·교육",
@@ -1042,6 +1045,34 @@ function importOrganized(event){
   reader.readAsText(file);
 }
 
+
+// ===== 백업 저장: 지금 북마크+카테고리를 파일로 내려받기 (「정리 파일」 버튼으로 그대로 다시 불러올 수 있음) =====
+function exportBackup(){
+  if(!archive.length){ alert("저장할 북마크가 없어."); return; }
+  const data={categories:categoryTree,bookmarks:archive};
+  const blob=new Blob([JSON.stringify(data)],{type:"application/json"});
+  const a=document.createElement("a");
+  const d=new Date();
+  const stamp=d.getFullYear()+String(d.getMonth()+1).padStart(2,"0")+String(d.getDate()).padStart(2,"0");
+  a.href=URL.createObjectURL(blob);
+  a.download="bookmarks-backup-"+stamp+".json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  localStorage.setItem("digitalArchiveLastBackup",String(Date.now()));
+}
+
+function backupReminder(){
+  if(!archive.length) return;
+  const last=parseInt(localStorage.getItem("digitalArchiveLastBackup")||"0",10);
+  const days=(Date.now()-last)/86400000;
+  if(!last || days>=7){
+    const btn=[...document.querySelectorAll(".actions .action")].find(b=>b.textContent.trim()==="백업 저장");
+    if(btn){ btn.classList.add("dark"); btn.textContent="백업 저장 ●"; }
+  }
+}
+
 function allowMainBookmarkDrop(event){
   event.preventDefault();
   if(event.dataTransfer) event.dataTransfer.dropEffect="copy";
@@ -1571,7 +1602,9 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("aiProvider").value = savedProvider;
   onProviderChange();
 
+  try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch{}
   render();
+  backupReminder();
 });
 
 document.querySelectorAll(".overlay").forEach(overlay => {
